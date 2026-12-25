@@ -3,12 +3,13 @@
  * Runs deterministic 2-leg seat-swapped duels across identical seed suites.
  */
 
-import { SEALED_BID_RULES, normalizeSeed, runDuel } from './engine.js';
-import { BUILT_IN_BOTS, TAKTIK_V1_BOT, TAKTIK_V2_BOT } from './bots.js';
+import { SEALED_BID_RULES, canonicalJson, hashStringPair, normalizeSeed, runDuel } from './engine.js';
+import { BUILT_IN_BOTS, MARGE_BOT, SPRINT_BOT, TAKTIK_V1_BOT, TAKTIK_V2_BOT, ZUFALL_FIX_BOT } from './bots.js';
 
 export const DEFAULT_COMPARE_SEEDS = Object.freeze([4092, 7183, 9521]);
+export const DEFAULT_REFERENCE_OPPONENTS = Object.freeze([SPRINT_BOT, MARGE_BOT, ZUFALL_FIX_BOT]);
 
-function normalizeSeedList(seedInput) {
+export function normalizeSeedList(seedInput) {
   if (Array.isArray(seedInput) && seedInput.length > 0) {
     return seedInput.map(normalizeSeed);
   }
@@ -26,11 +27,20 @@ function normalizeSeedList(seedInput) {
   return [...DEFAULT_COMPARE_SEEDS];
 }
 
-/**
- * Full round-robin of built-in bots across one or more deterministic seeds
- * (default: 3 seeds [4092, 7183, 9521] = 18 full 2-leg seat-swapped duels).
- * Computes W / D / L, league points (3W + 1D), average 2-leg duel score, and pairwise matrix.
- */
+function classifyChangeReason(rx, ry, subjectSeat, xBid, yBid, xWon, yWon, xDelta, yDelta) {
+  const xInvalid = subjectSeat === 'A' ? rx.invalidReasonA : rx.invalidReasonB;
+  const yInvalid = subjectSeat === 'A' ? ry.invalidReasonA : ry.invalidReasonB;
+  if (xInvalid === 'INSUFFICIENT_CAPACITY' && yWon) return 'CAP SAVED';
+  if (yInvalid === 'INSUFFICIENT_CAPACITY' && xWon) return 'CAP SAVED';
+  if ((ry.reason === 'TIE_SEAT_A' && yWon) || (rx.reason === 'TIE_SEAT_A' && xWon && !yWon)) return 'TIE→A';
+  if (xWon && yWon && yDelta !== xDelta) return 'MARGIN+';
+  if (!yWon && yBid === null && xBid !== null) return 'PASSED';
+  if (yWon && !xWon) return 'OUTBID';
+  if (xWon && !yWon) return yInvalid === 'PASS' ? 'PASSED' : 'OUTBID';
+  return yDelta >= xDelta ? 'MARGIN+' : 'OUTBID';
+}
+
+/** Full round-robin across seeds (5 bots × 3 seeds = 30 two-leg duels, 1,800 orders). */
 export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAULT_COMPARE_SEEDS) {
   const seeds = normalizeSeedList(seedInput);
   const stats = new Map();
@@ -56,7 +66,6 @@ export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAU
     matrix[bot.id] = {};
   }
 
-  // Initialize pairwise matrix buckets
   for (let i = 0; i < bots.length; i++) {
     for (let j = i + 1; j < bots.length; j++) {
       const a = bots[i];
@@ -65,6 +74,13 @@ export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAU
       matrix[b.id][a.id] = { myScore: 0, oppScore: 0, wins: 0, draws: 0, losses: 0, result: 'D', seed: seeds[0], logHash: '' };
     }
   }
+
+  let seatALegWins = 0;
+  let seatBLegWins = 0;
+  let legTies = 0;
+  let tieBreakToA = 0;
+  let unfilledOrders = 0;
+  let totalOrders = 0;
 
   const matches = [];
   for (const seed of seeds) {
@@ -92,6 +108,15 @@ export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAU
         if (!mAB.logHash) {
           mAB.logHash = duel.logHash;
           mBA.logHash = duel.logHash;
+        }
+
+        for (const leg of duel.legs) {
+          totalOrders += leg.rounds.length;
+          tieBreakToA += leg.tiesSeatA;
+          unfilledOrders += leg.unfilled;
+          if (leg.scoreSeatA > leg.scoreSeatB) seatALegWins += 1;
+          else if (leg.scoreSeatB > leg.scoreSeatA) seatBLegWins += 1;
+          else legTies += 1;
         }
 
         if (duel.legs[0].scoreSeatA > duel.legs[0].scoreSeatB) sA.legWins += 1;
@@ -156,10 +181,33 @@ export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAU
     if (b.scoreDiff !== a.scoreDiff) return b.scoreDiff - a.scoreDiff;
     return a.name.localeCompare(b.name);
   });
+  standings.forEach((row, idx) => { row.rank = idx + 1; });
 
-  standings.forEach((row, idx) => {
-    row.rank = idx + 1;
-  });
+  const totalLegs = matches.length * 2;
+  const decisiveLegs = Math.max(1, seatALegWins + seatBLegWins);
+  const leagueHash = hashStringPair(canonicalJson({
+    seeds,
+    standings: standings.map((s) => [s.id, s.wins, s.draws, s.losses, s.totalScore]),
+    matches: matches.map((m) => m.logHash),
+    seatALegWins,
+    seatBLegWins,
+    tieBreakToA,
+    unfilledOrders,
+  })).shortHash;
+
+  const seatSwapStats = {
+    totalDuels: matches.length,
+    totalLegs,
+    totalOrders,
+    seatALegWins,
+    seatBLegWins,
+    legTies,
+    tieBreakToA,
+    unfilledOrders,
+    seatAWinPct: Number(((seatALegWins / decisiveLegs) * 100).toFixed(1)),
+    seatBWinPct: Number(((seatBLegWins / decisiveLegs) * 100).toFixed(1)),
+    leagueHash,
+  };
 
   return {
     seed: seeds[0],
@@ -170,17 +218,15 @@ export function runRoundRobinLeaderboard(bots = BUILT_IN_BOTS, seedInput = DEFAU
     standings,
     matrix,
     matches,
+    seatSwapStats,
   };
 }
 
-/**
- * Compares Bot Version X (default Taktik v1) vs Version Y (default Taktik v2)
- * against the exact same 3 opponents on identical seeds, listing every changed order.
- */
+/** Compares Version X vs Version Y against the same 3 reference opponents on identical seeds. */
 export function compareBotVersions(
   botX = TAKTIK_V1_BOT,
   botY = TAKTIK_V2_BOT,
-  opponents = BUILT_IN_BOTS.filter((b) => b.id !== 'taktik-v1'),
+  opponents = DEFAULT_REFERENCE_OPPONENTS,
   seeds = DEFAULT_COMPARE_SEEDS,
 ) {
   const byOpponent = [];
@@ -236,6 +282,7 @@ export function compareBotVersions(
           const outcomeChanged = rx.winnerSeat !== ry.winnerSeat || rx.profit !== ry.profit || xDelta !== yDelta;
           if (outcomeChanged) {
             oppChanged += 1;
+            const reasonTag = classifyChangeReason(rx, ry, subjectSeat, xBid, yBid, xWon, yWon, xDelta, yDelta);
             changedOrders.push({
               opponentId: opp.id,
               opponentName: opp.name,
@@ -253,6 +300,7 @@ export function compareBotVersions(
               xDelta,
               yDelta,
               swing: yDelta - xDelta,
+              reasonTag,
               xReason: rx.reason,
               yReason: ry.reason,
             });

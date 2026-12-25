@@ -2,7 +2,7 @@
  * BotArena Sealed-Bid Delivery Orders Engine (100% deterministic, zero dependencies).
  * Implements exact contest rules: 30 orders, size 1..5, ceiling 8..28,
  * 24 start capacity per bot per leg, cost = 3 * size, lowest valid bid wins,
- * fixed Seat A tie-break, and 2-leg seat-swapped duels.
+ * fixed Seat A tie-break, 2-leg seat-swapped duels, and counterfactual replay.
  */
 
 export const SEALED_BID_RULES = Object.freeze({
@@ -28,7 +28,6 @@ export function normalizeSeed(seed) {
   return (Math.trunc(Math.abs(n)) >>> 0) || 1;
 }
 
-/** Deterministic Mulberry32 PRNG keyed by a 32-bit unsigned integer seed. */
 export function createSeededPrng(seed) {
   let state = normalizeSeed(seed);
   return function nextFloat() {
@@ -81,10 +80,7 @@ export function generateOrders(seed) {
   return orders;
 }
 
-/**
- * Validates one sealed bid against exact discipline rules:
- * valid iff integer bid > 3*size AND bid <= ceiling AND capacityRemaining >= size.
- */
+/** Validates one sealed bid: integer cost < bid <= ceiling and capacity >= size. */
 export function validateBid(bid, order, capacityRemaining) {
   if (capacityRemaining < order.size) {
     return { valid: false, reason: 'INSUFFICIENT_CAPACITY', label: `Cap ${capacityRemaining} < size ${order.size}` };
@@ -118,15 +114,7 @@ export function resolveOrder(order, rawBidA, capA, rawBidB, capB) {
       reason === 'UNPROFITABLE_CEILING'
         ? `Unfilled: ceiling (${order.ceiling}) is at or below cost (${order.cost} = 3×${order.size}). No profitable valid bid exists.`
         : `Unfilled: neither seat submitted a valid bid (A: ${checkA.label}; B: ${checkB.label}).`;
-    return {
-      winnerSeat: null,
-      winningBid: null,
-      profit: 0,
-      reason,
-      checkA,
-      checkB,
-      explanation,
-    };
+    return { winnerSeat: null, winningBid: null, profit: 0, reason, checkA, checkB, explanation };
   }
 
   if (checkA.valid && !checkB.valid) {
@@ -202,8 +190,8 @@ function safeCallBot(bot, state) {
   }
 }
 
-/** Runs one 30-order leg. Both seats start fresh with 24 capacity units. */
-export function runLeg(seed, legIndex, seatABot, seatBBot, orders) {
+/** Runs one 30-order leg (optional single-order seat bid override for counterfactuals). */
+export function runLeg(seed, legIndex, seatABot, seatBBot, orders, override = null) {
   const s = normalizeSeed(seed);
   const seq = orders || generateOrders(s);
   let capA = SEALED_BID_RULES.startCapacity;
@@ -240,10 +228,14 @@ export function runLeg(seed, legIndex, seatABot, seatBBot, orders) {
       history: sharedHistory,
     };
 
-    const bidA = safeCallBot(seatABot, stateA);
-    const bidB = safeCallBot(seatBBot, stateB);
-    const res = resolveOrder(order, bidA, capA, bidB, capB);
+    let bidA = safeCallBot(seatABot, stateA);
+    let bidB = safeCallBot(seatBBot, stateB);
+    if (override && order.orderIndex === override.orderIndex) {
+      if (override.seat === 'A') bidA = override.bid;
+      else if (override.seat === 'B') bidB = override.bid;
+    }
 
+    const res = resolveOrder(order, bidA, capA, bidB, capB);
     const capABefore = capA;
     const capBBefore = capB;
     let deltaA = 0;
@@ -259,7 +251,7 @@ export function runLeg(seed, legIndex, seatABot, seatBBot, orders) {
       deltaB = res.profit;
     }
 
-    const row = {
+    rounds.push({
       orderIndex: order.orderIndex,
       size: order.size,
       cost: order.cost,
@@ -283,8 +275,7 @@ export function runLeg(seed, legIndex, seatABot, seatBBot, orders) {
       capBAfter: capB,
       scoreAAfter: scoreA,
       scoreBAfter: scoreB,
-    };
-    rounds.push(row);
+    });
 
     publicHistory.push({
       orderIndex: order.orderIndex,
@@ -313,6 +304,97 @@ export function runLeg(seed, legIndex, seatABot, seatBBot, orders) {
     tiesSeatA: rounds.filter((r) => r.reason === 'TIE_SEAT_A').length,
     unfilled: rounds.filter((r) => r.winnerSeat === null).length,
     rounds,
+  };
+}
+
+function hashSingleLeg(seed, leg) {
+  return hashStringPair(canonicalJson({
+    seed,
+    legIndex: leg.legIndex,
+    seatABotId: leg.seatABotId,
+    seatBBotId: leg.seatBBotId,
+    scoreSeatA: leg.scoreSeatA,
+    scoreSeatB: leg.scoreSeatB,
+    rounds: leg.rounds.map((r) => [r.orderIndex, r.bidA, r.bidB, r.winnerSeat, r.profit, r.capAAfter, r.capBAfter]),
+  })).shortHash;
+}
+
+/**
+ * Deterministically replays legIndex (0|1) overriding one seat's bid on orderIndex (1..30).
+ * Propagates exact capacity & public history through order 30 with zero mutation of input duel.
+ */
+export function simulateCounterfactual(botA, botB, seed, legIndex, orderIndex, seat, overrideBid) {
+  const s = normalizeSeed(seed);
+  const legIdx = legIndex === 1 ? 1 : 0;
+  const targetSeat = seat === 'B' ? 'B' : 'A';
+  const targetOrder = Math.max(1, Math.min(SEALED_BID_RULES.orderCount, Math.round(Number(orderIndex) || 1)));
+  const cleanBid = overrideBid === null || overrideBid === undefined || overrideBid === ''
+    ? null
+    : Number.isInteger(Number(overrideBid)) ? Number(overrideBid) : overrideBid;
+
+  const orders = generateOrders(s);
+  const seatABot = legIdx === 0 ? botA : botB;
+  const seatBBot = legIdx === 0 ? botB : botA;
+
+  const origLeg = runLeg(s, legIdx + 1, seatABot, seatBBot, orders);
+  const cfLeg = runLeg(s, legIdx + 1, seatABot, seatBBot, orders, {
+    orderIndex: targetOrder,
+    seat: targetSeat,
+    bid: cleanBid,
+  });
+
+  const originalRow = origLeg.rounds[targetOrder - 1];
+  const cfRow = cfLeg.rounds[targetOrder - 1];
+  const targetOrderObj = orders[targetOrder - 1];
+  const seatCapBefore = targetSeat === 'A' ? originalRow.capABefore : originalRow.capBBefore;
+  const check = validateBid(cleanBid, targetOrderObj, seatCapBefore);
+  const originalBid = targetSeat === 'A' ? originalRow.bidA : originalRow.bidB;
+
+  const flippedOrders = [];
+  for (let i = 0; i < origLeg.rounds.length; i++) {
+    const r0 = origLeg.rounds[i];
+    const r1 = cfLeg.rounds[i];
+    if (r0.winnerSeat !== r1.winnerSeat || r0.profit !== r1.profit || r0.winningBid !== r1.winningBid) {
+      flippedOrders.push({
+        orderIndex: r1.orderIndex,
+        origWinner: r0.winnerSeat,
+        cfWinner: r1.winnerSeat,
+        origProfit: r0.profit,
+        cfProfit: r1.profit,
+        deltaA: r1.deltaA - r0.deltaA,
+        deltaB: r1.deltaB - r0.deltaB,
+        origBidA: r0.bidA,
+        origBidB: r0.bidB,
+        cfBidA: r1.bidA,
+        cfBidB: r1.bidB,
+      });
+    }
+  }
+
+  const origSeatScore = targetSeat === 'A' ? origLeg.scoreSeatA : origLeg.scoreSeatB;
+  const cfSeatScore = targetSeat === 'A' ? cfLeg.scoreSeatA : cfLeg.scoreSeatB;
+  const origOppScore = targetSeat === 'A' ? origLeg.scoreSeatB : origLeg.scoreSeatA;
+  const cfOppScore = targetSeat === 'A' ? cfLeg.scoreSeatB : cfLeg.scoreSeatA;
+
+  return {
+    valid: check.valid,
+    reason: check.reason,
+    seat: targetSeat,
+    orderIndex: targetOrder,
+    legIndex: legIdx,
+    originalBid,
+    overrideBid: cleanBid,
+    originalLegScoreA: origLeg.scoreSeatA,
+    originalLegScoreB: origLeg.scoreSeatB,
+    cfLegScoreA: cfLeg.scoreSeatA,
+    cfLegScoreB: cfLeg.scoreSeatB,
+    seatDelta: cfSeatScore - origSeatScore,
+    oppDelta: cfOppScore - origOppScore,
+    originalRow,
+    cfRow,
+    flippedOrders,
+    flippedCount: flippedOrders.length,
+    cfLegHash: hashSingleLeg(s, cfLeg),
   };
 }
 

@@ -34,13 +34,22 @@ MAKEFUN_OUTPUT_DIR=./out node main.ts
 - **Accounting:** winner spends `size` capacity and earns `bid - 3 * size` points.
 - **Seat-swap symmetry:** Leg 1 (`Bot A = Seat A, Bot B = Seat B`) and Leg 2 (`Bot B = Seat A, Bot A = Seat B`) replay the exact same 30 orders with 24 capacity reset on both bots. Higher 2-leg total wins; equal totals draw.
 
-## Built-in Screens
+## 5 Built-in Deterministic Bots (`game/src/bots.js`)
 
-1. **Arena (Live Duel):** Bot A/B & seed selectors, Play/Pause/Step Back/Step Forward, Leg 1 / Leg 2 (Swap) toggle, huge `54px` Seed & Log Hash strip, dual-leg 60-order cumulative chart with `SEAT SWAP · 24c RESET` divider, and live order ledger.
-2. **Replay:** Reopen any duel from its seed, step through every order with timeline scrubber, explicit *Why Won / Lost* forensic breakdown, huge `54px` Seed & Log Hash, and Developer API quick-bar (`Export JSON`, `Import JSON`, `FNV-64` hash verification).
-3. **Leaderboard:** Multi-seed round-robin of all 4 built-in bots (`Sprint`, `Marge`, `Taktik v1`, `Zufall-fix`) across seeds `[4092, 7183, 9521]` (**18 full 2-leg seat-swapped duels**), reporting `W–D–L`, League Points (`3W + 1D`), Avg Score, Total Score, Differential, and clickable aggregate pairwise matrix.
-4. **Version Comparison:** Runs `Taktik v1` vs `Taktik v2` against the exact same 3 opponents (`Sprint`, `Marge`, `Zufall-fix`) on identical seeds `[4092, 7183, 9521]`, showing score delta, win delta, grouped opponent bar chart, and the exact list of changed orders.
-5. **Developer Page:** Documents `decideBid(state) => integer | null`, includes a safe parameterized bot sandbox (no `eval`), and provides full duel-log JSON download, copy, file upload, paste import, and deterministic FNV-64 hash verification.
+- **`Sprint` (Volume):** aggressive bidder near `cost + 1` to win early order volume.
+- **`Marge` (Margin):** protects unit margin near `75%` of the ceiling spread; skips thin orders.
+- **`Taktik v1` (Adaptive):** scales bid ratio dynamically by remaining capacity and orders left.
+- **`Adaptiv` (Learner):** online deterministic opponent-shading learner using an EWMA of **public** completed-order clearing ratios (`state.history` only — zero hidden opponent bids, zero `Math.random()`).
+- **`Zufall-fix` (Seeded PRNG):** fully reproducible Mulberry32 bidder keyed by seed, leg, order index, and seat.
+- Plus **`Taktik v2` (Yield v2):** tunable capacity-economics upgrade (`createTunedTaktikV2`) evaluated against `Sprint`, `Marge`, and `Zufall-fix` in Version Comparison.
+
+## Built-in Screens (Round 2)
+
+1. **Arena (Live Duel):** Bot A/B & seed selectors, Play/Pause/Step Back/Step Forward, Leg 1 / Leg 2 (Swap) toggle, huge `52px` Seed & Log Hash strip, dual-leg 60-order cumulative chart with exact active step cursor & `SEAT SWAP · 24c RESET` divider, proportional **Seat-Swap Leg 1 / Leg 2 Balance Pill**, and 10-row live order ledger.
+2. **Replay + Counterfactual Bid Lab:** Reopen any duel from its seed, step through the 30-order strip, inspect *Why Won / Lost*, **override either seat's bid on any order (`−1`, `+1`, `PASS`, `Reset`) via `simulateCounterfactual(...)`** to watch downstream capacity cascades and flipped orders without mutating the actual duel, plus huge Seed & Log Hash and Developer API quick-bar (`Export JSON`, `Import JSON`, `FNV-64` hash verification).
+3. **Leaderboard + Seat-Swap Diagnostics:** Full 5-bot round-robin (`Adaptiv`, `Marge`, `Taktik v1`, `Zufall-fix`, `Sprint`) across seeds `[4092, 7183, 9521]` (**30 two-leg duels, 60 legs, 1,800 orders**), 5×5 clickable pairwise matrix, live **Seat-Swap Fairness & Tie-Break Diagnostics** (Seat A vs Seat B leg wins, `TIE→A`, unfilled orders, league hash), and **`Export CSV` / `Export JSON`**.
+4. **Version Comparison + What-If V2 Tuning Lab:** Runs `Taktik v1` vs `Taktik v2` against the exact same 3 opponents (`Sprint`, `Marge`, `Zufall-fix`) on identical seeds `[4092, 7183, 9521]`, with live **`Margin Floor`, `Scarcity Slope`, and `Ceiling Shade` sliders** + `Default` / `Aggressive` / `Margin-Lock` presets, grouped bar chart, **`REASON` badge column** (`CAP SAVED`, `OUTBID`, `TIE→A`, `MARGIN+`, `PASSED`), and **`Export CSV Diff`**.
+5. **Developer Page:** Documents `decideBid(state) => integer | null`, safe parameterized bot sandbox (zero `eval`), JSON export/import with FNV-64 hash verification, and CSV report downloads (`exportLeaderboardCSV`, `exportComparisonCSV`).
 
 ## Bot Interface (`game/src/bots.js`)
 
@@ -76,13 +85,14 @@ export const MY_BOT = Object.freeze({
 ## Architecture
 
 - `game/index.html` — static entry point (inline SVG favicon, zero external assets)
-- `game/src/engine.js` — `SEALED_BID_RULES`, `createSeededPrng`, `generateOrders`, `validateBid`, `resolveOrder`, `runLeg`, `runDuel`, `hashDuelLog`
-- `game/src/bots.js` — `BOT_INTERFACE`, `SPRINT_BOT`, `MARGE_BOT`, `TAKTIK_V1_BOT`, `TAKTIK_V2_BOT`, `ZUFALL_FIX_BOT`, `createCustomParamBot`
-- `game/src/league.js` — `runRoundRobinLeaderboard`, `compareBotVersions`
-- `game/src/logIO.js` — `exportDuelLogJSON`, `importDuelLogJSON`, `verifyDuelLogHash`
+- `game/src/engine.js` — `SEALED_BID_RULES`, `createSeededPrng`, `generateOrders`, `validateBid`, `resolveOrder`, `runLeg`, `runDuel`, `simulateCounterfactual`, `hashDuelLog`
+- `game/src/bots.js` — `BOT_INTERFACE`, `DEFAULT_V2_TUNING`, `SPRINT_BOT`, `MARGE_BOT`, `TAKTIK_V1_BOT`, `TAKTIK_V2_BOT`, `ADAPTIV_BOT`, `ZUFALL_FIX_BOT`, `createTunedTaktikV2`, `createCustomParamBot`
+- `game/src/league.js` — `runRoundRobinLeaderboard` (with `seatSwapStats`), `compareBotVersions` (with `reasonTag`)
+- `game/src/logIO.js` — `exportDuelLogJSON`, `exportLeaderboardCSV`, `exportComparisonCSV`, `importDuelLogJSON`, `verifyDuelLogHash`
 - `game/src/charts.js` — DPR-aware offline HTML5 `<canvas>` charts
 - `game/src/ui.js` — pure HTML renderers for all 5 functional screens
-- `game/src/app.js` — app controller (also re-exports `BOT_INTERFACE`, `exportDuelLogJSON`, `importDuelLogJSON`, `verifyDuelLogHash`)
+- `game/src/app.js` — app controller (also re-exports bot & I/O helpers)
+- `game/src/styles.css` — Swiss Precision Lab cream/charcoal editorial stylesheet
 
 ## License
 

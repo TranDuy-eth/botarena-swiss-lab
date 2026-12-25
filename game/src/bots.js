@@ -22,6 +22,12 @@ export const BOT_INTERFACE = Object.freeze({
   returnContract: 'Integer bid with cost < bid <= priceCeiling and ownCapacityRemaining >= orderSize, or null to pass.',
 });
 
+export const DEFAULT_V2_TUNING = Object.freeze({
+  marginFloor: 2,
+  scarcitySlope: 0.42,
+  ceilingShade: 0.88,
+});
+
 function canAfford(state) {
   return state.ownCapacityRemaining >= state.orderSize && state.priceCeiling > state.cost;
 }
@@ -33,11 +39,28 @@ function clampValidBid(rawBid, state) {
   return Math.max(minBid, Math.min(maxBid, Math.round(rawBid)));
 }
 
-/** Deterministic PRNG derived solely from public state (seed, leg, orderIndex, seat). */
 function seededOrderRng(state, salt) {
   const seatBit = state.seat === 'A' ? 101 : 211;
   const mixed = (state.seed ^ Math.imul(state.legIndex, 7919) ^ Math.imul(state.orderIndex, 104729) ^ seatBit ^ salt) >>> 0;
   return createSeededPrng(mixed);
+}
+
+/** Reads ONLY public completed orders to infer opponent spend and winning clearing ratios. */
+function observePublicRival(state) {
+  let oppSpent = 0;
+  let ewmaRatio = 0.68;
+  let oppWins = 0;
+  for (const h of state.history) {
+    if (h.winningSeat !== null && h.winningSeat !== state.seat) {
+      oppSpent += h.orderSize;
+      if (h.priceCeiling > h.cost) {
+        const obs = (h.winningBid - h.cost) / (h.priceCeiling - h.cost);
+        ewmaRatio = oppWins === 0 ? obs : ewmaRatio * 0.55 + obs * 0.45;
+        oppWins += 1;
+      }
+    }
+  }
+  return { oppSpent, oppCapEst: Math.max(0, 24 - oppSpent), oppEwma: ewmaRatio, oppWins };
 }
 
 /** Sprint: aggressive volume bidder that bids close to cost+1 to capture orders early. */
@@ -94,76 +117,121 @@ export const TAKTIK_V1_BOT = Object.freeze({
 });
 
 /**
- * Taktik v2: upgraded capacity-economics bidder that values the 24-unit budget carefully.
- * Lets aggressive rivals burn capacity on thin spreads, tracks inferred opponent spend
- * strictly from public history, and captures high-ceiling orders at premium margin.
+ * Adaptiv: online deterministic opponent-shading learner using ONLY public state.history.
+ * Tracks EWMA of rival winning bid ratios and rival inferred remaining capacity.
  */
-export const TAKTIK_V2_BOT = Object.freeze({
-  id: 'taktik-v2',
-  name: 'Taktik v2',
-  version: '2.0',
-  tag: 'Yield v2',
-  color: '#B45309',
-  description: 'Protects scarce capacity for high-yield orders and prices up as rival capacity drains.',
+export const ADAPTIV_BOT = Object.freeze({
+  id: 'adaptiv',
+  name: 'Adaptiv',
+  version: '1.0',
+  tag: 'Learner',
+  color: '#7C3AED',
+  description: 'Online opponent-shading learner using EWMA of public clearing ratios.',
   decideBid(state) {
     if (!canAfford(state)) return null;
     const spread = state.priceCeiling - state.cost;
     const unitYield = spread / state.orderSize;
     const ordersLeft = Math.max(1, state.totalOrders - state.orderIndex + 1);
     const cap = state.ownCapacityRemaining;
+    const { oppCapEst, oppEwma, oppWins } = observePublicRival(state);
 
-    // Infer rival capacity spent strictly from public past outcomes (no hidden state).
-    let oppSpent = 0;
-    for (const h of state.history) {
-      if (h.winningSeat !== null && h.winningSeat !== state.seat) {
-        oppSpent += h.orderSize;
-      }
-    }
-    const oppCapEst = Math.max(0, 24 - oppSpent);
-
-    // If rival appears exhausted on this order size, extract full ceiling margin!
     if (oppCapEst < state.orderSize) {
       return clampValidBid(state.priceCeiling, state);
     }
 
-    // Reserve capacity early for lucrative profit-per-unit orders.
-    const yieldFloor = ordersLeft > 14 ? 2.6 : ordersLeft > 7 ? 1.8 : 0.8;
-    if (unitYield < yieldFloor && cap <= 18) {
-      return null;
-    }
+    const yieldGate = ordersLeft > 15 ? 2.1 : ordersLeft > 7 ? 1.4 : 0.7;
+    if (unitYield < yieldGate && cap <= 20) return null;
 
-    // Estimate rival clearing pace from public history to undercut only when high-margin.
-    const oppWins = state.history.filter((h) => h.winningSeat !== null && h.winningSeat !== state.seat && h.priceCeiling > h.cost);
-    const recent = oppWins.slice(-4);
-    let oppAvgRatio = 0.72;
-    if (recent.length > 0) {
-      let sum = 0;
-      for (const h of recent) {
-        sum += (h.winningBid - h.cost) / Math.max(1, h.priceCeiling - h.cost);
-      }
-      oppAvgRatio = sum / recent.length;
-    }
-
-    // Against high-margin rivals, undercut lightly on big yields; against sprinters, hold high margin.
-    let targetRatio;
-    if (oppAvgRatio >= 0.62) {
-      targetRatio = Math.max(0.58, oppAvgRatio - 0.08);
-    } else if (unitYield >= 4.0) {
-      targetRatio = 0.88;
+    let shadeRatio;
+    if (oppWins >= 2 && oppEwma >= 0.58) {
+      shadeRatio = Math.max(0.56, oppEwma - 0.06);
+    } else if (oppWins >= 2 && oppEwma < 0.36) {
+      // Hold premium margin against volume sprinters instead of racing to cost+1.
+      shadeRatio = unitYield >= 3.5 ? 0.86 : 0.92;
     } else {
-      targetRatio = 0.94;
+      shadeRatio = 0.68 + (1 - cap / 24) * 0.14;
     }
 
-    if (oppCapEst <= 6 && ordersLeft >= 5) {
-      targetRatio = Math.max(targetRatio, 0.95);
+    if (oppCapEst <= 7 && ordersLeft >= 4) shadeRatio = Math.max(shadeRatio, 0.93);
+    if (state.seat === 'A' && oppWins >= 1 && spread >= 6 && shadeRatio > 0.62) {
+      // Seat A wins ties, so shade slightly firmer only when rival bids high.
+      shadeRatio = Math.min(0.95, shadeRatio + 0.02);
     }
-    if (cap <= 5 && ordersLeft >= 6 && unitYield < 3.5) {
-      return null;
-    }
-
-    return clampValidBid(state.cost + Math.round(spread * targetRatio), state);
+    return clampValidBid(state.cost + Math.round(spread * shadeRatio), state);
   },
 });
+
+/** Tunable Taktik v2 factory driving both default comparison and the What-If Tuning Lab. */
+export function createTunedTaktikV2(params = DEFAULT_V2_TUNING) {
+  const marginFloor = Math.max(0, Math.min(6, Number(params?.marginFloor ?? DEFAULT_V2_TUNING.marginFloor)));
+  const scarcitySlope = Math.max(0, Math.min(1, Number(params?.scarcitySlope ?? DEFAULT_V2_TUNING.scarcitySlope)));
+  const ceilingShade = Math.max(0.4, Math.min(1, Number(params?.ceilingShade ?? DEFAULT_V2_TUNING.ceilingShade)));
+
+  return Object.freeze({
+    id: 'taktik-v2',
+    name: 'Taktik v2',
+    version: '2.0',
+    tag: 'Yield v2',
+    color: '#B45309',
+    tuning: Object.freeze({ marginFloor, scarcitySlope, ceilingShade }),
+    description: `Capacity-economics v2 (floor ${marginFloor.toFixed(1)}, slope ${scarcitySlope.toFixed(2)}, shade ${Math.round(ceilingShade * 100)}%).`,
+    decideBid(state) {
+      if (!canAfford(state)) return null;
+      const spread = state.priceCeiling - state.cost;
+      const unitYield = spread / state.orderSize;
+      const ordersLeft = Math.max(1, state.totalOrders - state.orderIndex + 1);
+      const cap = state.ownCapacityRemaining;
+      const { oppCapEst } = observePublicRival(state);
+
+      if (oppCapEst < state.orderSize) {
+        return clampValidBid(state.priceCeiling, state);
+      }
+
+      const scale = Math.max(0, marginFloor / 2);
+      const yieldFloor = (ordersLeft > 14 ? 2.6 : ordersLeft > 7 ? 1.8 : 0.8) * scale;
+      if (unitYield < yieldFloor && cap <= 18) {
+        return null;
+      }
+
+      const oppWins = state.history.filter(
+        (h) => h.winningSeat !== null && h.winningSeat !== state.seat && h.priceCeiling > h.cost,
+      );
+      const recent = oppWins.slice(-4);
+      let oppAvgRatio = 0.72;
+      if (recent.length > 0) {
+        let sum = 0;
+        for (const h of recent) {
+          sum += (h.winningBid - h.cost) / Math.max(1, h.priceCeiling - h.cost);
+        }
+        oppAvgRatio = sum / recent.length;
+      }
+
+      let targetRatio;
+      if (oppAvgRatio >= 0.62) {
+        const undercut = 0.08 + (scarcitySlope - 0.42) * 0.25;
+        targetRatio = Math.max(0.45, Math.min(0.96, oppAvgRatio - undercut));
+      } else if (unitYield >= 4.0) {
+        targetRatio = ceilingShade;
+      } else {
+        targetRatio = Math.min(0.98, ceilingShade + 0.06);
+      }
+
+      const drainBoost = Math.max(0, (1 - cap / 24) - 0.5) * (scarcitySlope - 0.42) * 0.4;
+      targetRatio = Math.max(0.35, Math.min(1.0, targetRatio + drainBoost));
+
+      if (oppCapEst <= 6 && ordersLeft >= 5) {
+        targetRatio = Math.max(targetRatio, 0.95);
+      }
+      if (cap <= 5 && ordersLeft >= 6 && unitYield < 3.5 * Math.max(0.5, scale)) {
+        return null;
+      }
+
+      return clampValidBid(state.cost + Math.round(spread * targetRatio), state);
+    },
+  });
+}
+
+export const TAKTIK_V2_BOT = createTunedTaktikV2(DEFAULT_V2_TUNING);
 
 /** Zufall-fix: deterministic seeded PRNG bot (reproducible per seed/order/seat). */
 export const ZUFALL_FIX_BOT = Object.freeze({
@@ -171,7 +239,7 @@ export const ZUFALL_FIX_BOT = Object.freeze({
   name: 'Zufall-fix',
   version: '1.0',
   tag: 'Seeded PRNG',
-  color: '#6D28D9',
+  color: '#475569',
   description: 'Deterministic seeded pseudo-random bidder (zero Math.random()).',
   decideBid(state) {
     if (!canAfford(state)) return null;
@@ -210,6 +278,7 @@ export const BUILT_IN_BOTS = Object.freeze([
   SPRINT_BOT,
   MARGE_BOT,
   TAKTIK_V1_BOT,
+  ADAPTIV_BOT,
   ZUFALL_FIX_BOT,
 ]);
 
@@ -218,6 +287,7 @@ export const ALL_BOTS = Object.freeze([
   MARGE_BOT,
   TAKTIK_V1_BOT,
   TAKTIK_V2_BOT,
+  ADAPTIV_BOT,
   ZUFALL_FIX_BOT,
 ]);
 
